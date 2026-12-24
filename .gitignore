@@ -1,0 +1,28 @@
+# Secrets — NEVER commit a real key (a key in history = 0 for repo points)
+.env
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# The data pack — downloaded/unzipped locally, never committed
+data/
+veldra_ops_pack.zip
+*.zip
+
+# Conversation traces
+traces/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

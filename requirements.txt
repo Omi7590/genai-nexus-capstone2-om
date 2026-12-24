@@ -1,0 +1,4 @@
+# Pinned during environment setup (see README). Core dependencies:
+mcp==1.18.0
+google-genai==1.46.0
+python-dotenv==1.1.1
