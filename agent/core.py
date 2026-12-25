@@ -15,6 +15,7 @@ import time
 
 from dotenv import load_dotenv
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
 
 from agent.mcp_client import open_session, result_text
@@ -22,10 +23,14 @@ from agent.trace import Tracer
 
 load_dotenv()
 
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
+# If the primary model is overloaded (503), fall back to the lighter model.
+FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+_MODELS = [MODEL] + ([FALLBACK_MODEL] if FALLBACK_MODEL and FALLBACK_MODEL != MODEL else [])
 MAX_STEPS = int(os.environ.get("AGENT_MAX_STEPS", "14"))
 MAX_TOOL_RESULT_CHARS = int(os.environ.get("AGENT_MAX_TOOL_CHARS", "6000"))
 MAX_LOG_LINES = int(os.environ.get("AGENT_MAX_LOG_LINES", "25"))
+_MAX_API_RETRIES = int(os.environ.get("AGENT_MAX_API_RETRIES", "4"))
 
 # Conversation history per session_id (list of google.genai Content). run_tasks.py runs one
 # process per task, so this persists across a task's messages.
@@ -100,6 +105,34 @@ def _client() -> genai.Client:
     return _CLIENT
 
 
+def _is_overload(exc: Exception) -> bool:
+    """A transient 'try again' error: 503 overloaded or 429 rate limit."""
+    if isinstance(exc, genai_errors.ServerError):
+        return True
+    text = str(exc)
+    return "429" in text or "RESOURCE_EXHAUSTED" in text or "503" in text or "UNAVAILABLE" in text
+
+
+async def _generate(contents: list, config: types.GenerateContentConfig):
+    """Call Gemini off the event loop, retrying transient overloads and falling back to the
+    lighter model, so a temporary 503/429 doesn't crash the task."""
+    last: Exception | None = None
+    for model in _MODELS:
+        for attempt in range(_MAX_API_RETRIES):
+            try:
+                return await asyncio.to_thread(
+                    _client().models.generate_content, model=model, contents=contents, config=config)
+            except genai_errors.ClientError as exc:
+                if not _is_overload(exc):
+                    raise
+                last = exc
+                await asyncio.sleep(min(2 ** attempt, 8))
+            except genai_errors.ServerError as exc:
+                last = exc
+                await asyncio.sleep(min(2 ** attempt, 8))
+    raise last if last else RuntimeError("Gemini call failed with no response.")
+
+
 async def _load_docs(session) -> str:
     global _DOCS_CACHE
     if _DOCS_CACHE is not None:
@@ -142,7 +175,7 @@ async def _arespond(session_id: str, user: str, message: str) -> str:
 
         reply = ""
         for step in range(MAX_STEPS):
-            response = _client().models.generate_content(model=MODEL, contents=history, config=config)
+            response = await _generate(history, config)
             if not response.candidates:
                 break
             content = response.candidates[0].content
@@ -177,25 +210,25 @@ async def _arespond(session_id: str, user: str, message: str) -> str:
             history.append(types.Content(role="user", parts=fr_parts))
         else:
             # Step budget exhausted: force a closing summary without tools.
-            reply = _force_summary(history, system_instruction)
+            reply = await _force_summary(history, system_instruction)
             tracer.event("step_limit_summary", text=reply)
 
         if not reply:
-            reply = _force_summary(history, system_instruction)
+            reply = await _force_summary(history, system_instruction)
             tracer.event("empty_reply_summary", text=reply)
 
     tracer.flush()
     return reply
 
 
-def _force_summary(history: list, system_instruction: str) -> str:
+async def _force_summary(history: list, system_instruction: str) -> str:
     nudge = types.Content(role="user", parts=[types.Part.from_text(
         text="Summarise now for the engineer in two or three sentences: the cause (service and "
              "deployment ID if any) and what was done or what you are waiting for. Do not call tools.")])
     try:
-        response = _client().models.generate_content(
-            model=MODEL, contents=history + [nudge],
-            config=types.GenerateContentConfig(system_instruction=system_instruction, temperature=0))
+        response = await _generate(
+            history + [nudge],
+            types.GenerateContentConfig(system_instruction=system_instruction, temperature=0))
         return (response.text or "").strip() or "I could not complete the investigation in the step budget."
     except Exception as exc:  # pragma: no cover
         return f"I could not complete the investigation ({exc})."
