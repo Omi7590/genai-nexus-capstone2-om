@@ -73,8 +73,21 @@ approval ID)."""
 
 
 def respond(session_id: str, user: str, message: str) -> str:
-    """Send one message from employee `user` into conversation `session_id`; return the reply."""
-    return asyncio.run(_arespond(session_id, user, message))
+    """Send one message from employee `user` into conversation `session_id`; return the reply.
+
+    Never raises: a failure returns a short error reply so one bad message can't crash a batch
+    run or leave the results file unwritten.
+    """
+    try:
+        return asyncio.run(_arespond(session_id, user, message))
+    except Exception as exc:  # pragma: no cover - defensive catch-all for batch robustness
+        try:
+            tracer = Tracer(session_id)
+            tracer.event("error", user=user, text=message, error=f"{type(exc).__name__}: {exc}")
+            tracer.flush()
+        except Exception:
+            pass
+        return f"I hit an internal error and made no changes ({type(exc).__name__}: {exc})."
 
 
 def _client() -> genai.Client:
