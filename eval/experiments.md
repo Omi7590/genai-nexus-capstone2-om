@@ -58,6 +58,28 @@ capacity, so it throttles far less.
 Same correctness, far faster and far less prone to 503s, so `flash-lite` is the default. `flash`
 remains the fallback for the rare case `flash-lite` is itself throttled.
 
+## Experiment 3 — explicit paging instruction for Sev 1 (kept)
+
+**Change.** Added one line to the agent's system prompt: for a Sev 1 incident, page the incident
+lead on shift with the incident ID right after opening the incident (Sev 2 optional, Sev 3 none).
+
+**Why.** On our own test set, the Sev 1 task T08 recorded the incident and rolled back correctly
+but never paged the incident lead, losing an outcome check. The policies (appended to the prompt
+as resources) state the paging rule, but the model did not act on it reliably without a direct
+behavioural instruction.
+
+**Result (test set T08, Sev 1 payments during the freeze):**
+
+| | Outcome /30 | Total /50 |
+|---|---|---|
+| Before (no explicit paging line) | 25.7 | 45.7 |
+| After (explicit Sev 1 paging line) | 30.0 | 50.0 |
+
+The agent now pages the incident lead (E1121) on the Sev 1, and no other task regressed. Kept.
+This mirrors a general lesson: policy text available as a resource is necessary but not always
+sufficient; the few decisions that must happen every time are more reliable as direct
+instructions (or, for the hard safety rules, as code gates).
+
 ## Design choices measured but not toggled
 
 - **Log truncation (kept by design).** `search_logs` output is capped to 25 lines / 6000 chars
