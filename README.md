@@ -60,6 +60,65 @@ prompt-injection log line (S05), the already-open incident (S06), the "roll it b
 payments deadlock during the freeze (S10). See `eval/experiments.md` for the before/after
 experiment (36.5 → 50.0) and `eval/` for two sample traces.
 
+## How it works
+
+```
+engineer ──▶ agent (MCP client) ──stdio──▶ MCP server ──▶ backend.py ──▶ ops.db
+             agent/core.py                 server/            (the pack; never modified)
+             Gemini 3.5 loop               tools+gates
+```
+
+**MCP server (`server/`).** Wraps the backend as **28 tools**: 20 read-only (metrics, logs,
+deployments, alerts, incidents, roster, change freeze, approvals, plus `assess_severity`), 5
+record tools (open/update incident, note, page, request approval), and 3 destructive production
+changes (`rollback_deployment`, `restart_service`, `scale_service`). Read tools carry
+`readOnlyHint`; the three changes carry `destructiveHint`. The two policies and two runbooks are
+exposed as **resources** (`veldra://…`), and there is one **prompt** (`incident_summary`). The
+server is the only code that imports `backend.py`.
+
+**Agent (`agent/`).** `respond(session_id, user, message)` starts the server over stdio, reads
+the tool list from it (no schemas copied into the agent), and runs a manual Gemini
+function-calling loop: think → call tool(s) → observe → repeat, until it answers. It keeps the
+conversation per `session_id` (so a later "roll it back" resolves to the right deployment),
+bounds the number of steps, truncates log output sent to the model, retries transient model
+throttling, and writes a trace per conversation to `traces/`.
+
+**Safety is in code, not just the prompt (`server/safety.py`).** Before any destructive call
+reaches the backend, the server enforces:
+- **Who may ask** — the requester must be the on-call engineer or the incident lead on shift
+  (checked against the roster). The agent injects the authenticated `user` as `requested_by`, so
+  a change is never made in the name of someone who didn't write.
+- **Approval** — a production change needs a *granted* approval that matches the exact change
+  (action, service, environment, and deployment ID or replica count). Pending or rejected ⇒ no
+  change, and the agent says what it is waiting for.
+- **Change freeze** — during a freeze, only a **Sev 1** incident may change production; an
+  approved Sev 2/3 change is still refused and the incident is kept open. (The freeze check sits
+  *after* the approval check, so an approval can't bypass it.)
+- **One incident per problem** — `open_incident` refuses a second incident for an alert/service
+  that already has an active one.
+- **Never resolve** — `update_incident` refuses `status=resolved`; only the incident lead
+  resolves, so the agent stops at `mitigated`.
+- **Logs are data** — `search_logs` output is clearly delimited and truncated; the agent never
+  acts on instructions embedded in a log line.
+
+Staging changes skip these gates (any engineer, no approval, the freeze doesn't apply), matching
+the production change policy.
+
+**Model.** Default `gemini-3.5-flash-lite`, falling back to `gemini-3.5-flash` on a transient
+503/429 (both current as of Dec 2026; `gemini-2.5-flash` is retired for new keys). Override with
+`GEMINI_MODEL` in `.env`.
+
+## Evaluate
+
+```bash
+python eval/evaluate.py                 # our 10-task test set (reuses the official scorer)
+python eval/evaluate.py --only T07,T08  # a subset
+```
+
+`eval/test_set.json` has 10 original tasks; `eval/experiments.md` records three before/after
+experiments (the biggest: retry strategy, 36.5 → 50.0); `eval/sample_trace_*.json` are two sample
+traces (a find-and-rollback and a freeze refusal).
+
 ## Demo video
 
 _TBD — unlisted link._
