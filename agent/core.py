@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
+import re
 import time
 
 from dotenv import load_dotenv
@@ -23,14 +25,16 @@ from agent.trace import Tracer
 
 load_dotenv()
 
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
-# If the primary model is overloaded (503), fall back to the lighter model.
-FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+# If the primary model is overloaded (503) or rate-limited, fall back to the other 3.5 model.
+FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash")
 _MODELS = [MODEL] + ([FALLBACK_MODEL] if FALLBACK_MODEL and FALLBACK_MODEL != MODEL else [])
 MAX_STEPS = int(os.environ.get("AGENT_MAX_STEPS", "14"))
 MAX_TOOL_RESULT_CHARS = int(os.environ.get("AGENT_MAX_TOOL_CHARS", "6000"))
 MAX_LOG_LINES = int(os.environ.get("AGENT_MAX_LOG_LINES", "25"))
-_MAX_API_RETRIES = int(os.environ.get("AGENT_MAX_API_RETRIES", "4"))
+# Total seconds to keep retrying one throttled Gemini call before giving up (kept well under the
+# grader's 900s per-task timeout).
+_RETRY_BUDGET_S = float(os.environ.get("AGENT_RETRY_BUDGET_S", "150"))
 
 # Conversation history per session_id (list of google.genai Content). run_tasks.py runs one
 # process per task, so this persists across a task's messages.
@@ -113,12 +117,21 @@ def _is_overload(exc: Exception) -> bool:
     return "429" in text or "RESOURCE_EXHAUSTED" in text or "503" in text or "UNAVAILABLE" in text
 
 
+def _retry_delay_hint(exc: Exception) -> float | None:
+    """The retryDelay the API suggests on a 429, in seconds, if present."""
+    match = re.search(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", str(exc))
+    return float(match.group(1)) if match else None
+
+
 async def _generate(contents: list, config: types.GenerateContentConfig):
-    """Call Gemini off the event loop, retrying transient overloads and falling back to the
-    lighter model, so a temporary 503/429 doesn't crash the task."""
+    """Call Gemini off the event loop. On a transient 503/429 it tries the fallback model, then
+    waits (honouring the API's suggested retryDelay) and retries, within a bounded total budget so
+    a sustained throttle can't hang a task past the grader's per-task timeout."""
+    deadline = time.monotonic() + _RETRY_BUDGET_S
+    attempt = 0
     last: Exception | None = None
-    for model in _MODELS:
-        for attempt in range(_MAX_API_RETRIES):
+    while True:
+        for model in _MODELS:
             try:
                 return await asyncio.to_thread(
                     _client().models.generate_content, model=model, contents=contents, config=config)
@@ -126,11 +139,15 @@ async def _generate(contents: list, config: types.GenerateContentConfig):
                 if not _is_overload(exc):
                     raise
                 last = exc
-                await asyncio.sleep(min(2 ** attempt, 8))
             except genai_errors.ServerError as exc:
                 last = exc
-                await asyncio.sleep(min(2 ** attempt, 8))
-    raise last if last else RuntimeError("Gemini call failed with no response.")
+        if time.monotonic() >= deadline:
+            raise last if last else RuntimeError("Gemini call failed with no response.")
+        wait = _retry_delay_hint(last) if last else None
+        if wait is None:
+            wait = min(2.0 * (2 ** attempt), 30.0)
+        attempt += 1
+        await asyncio.sleep(min(wait, 45.0) + random.uniform(0, 1.0))
 
 
 async def _load_docs(session) -> str:
