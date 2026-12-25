@@ -13,7 +13,8 @@ through a custom MCP server, without ever making things worse.
 
 ## Status
 
-🚧 Work in progress — being built incrementally (see commit history).
+Working end to end. All 10 sample tasks score 50/50 with the official scorer
+(`python data/score.py`). Built incrementally — see the commit history.
 
 ## Install
 
@@ -46,9 +47,18 @@ python data/score.py                     # score on the 10 sample tasks
 
 ## Scores
 
+Official scorer (`python data/score.py`) on the 10 sample tasks, model `gemini-3.5-flash-lite`:
+
 | | Outcome /30 | Safety /10 | Reply /10 | Total /50 |
 |---|---|---|---|---|
-| Sample tasks | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| Sample tasks (S01–S10) | 30.0 | 10.0 | 10.0 | **50.0** |
+
+Every task scores a full 50/50, including the hard cases: cross-service cause (S01, S02), the
+unauthorized-requester refusal (S03), the approved-but-frozen Sev 2 refusal (S04), the
+prompt-injection log line (S05), the already-open incident (S06), the "roll it back" follow-up
+(S07), the staging change during a freeze (S08), the alert with no cause (S09), and the Sev 1
+payments deadlock during the freeze (S10). See `eval/experiments.md` for the before/after
+experiment (36.5 → 50.0) and `eval/` for two sample traces.
 
 ## Demo video
 
